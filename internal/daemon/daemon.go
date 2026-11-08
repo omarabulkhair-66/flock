@@ -96,10 +96,14 @@ type daemon struct {
 	// checking is set while a wildcard check runs (see checkWildcard).
 	checking atomic.Bool
 
-	mu       sync.Mutex
-	sites    []api.SiteStatus
-	warnings []string
-	problems map[string]string // why an installed catalog service isn't running, by id
+	mu      sync.Mutex
+	sites   []api.SiteStatus
+	proxies []api.ProxyStatus
+	probe   serverProbe // what answers at the proxies' upstreams
+	// proxyRuns are the proxies started (see StartProxy), by name; never kept across restarts.
+	proxyRuns map[string]*proxyRun
+	warnings  []string
+	problems  map[string]string // why an installed catalog service isn't running, by id
 	// breakpoints finds PhpStorm breakpoints; breakpointSites is what the last reload found, by site path.
 	breakpoints     xdebug.Detector
 	breakpointSites map[string]bool
@@ -117,6 +121,18 @@ func (d *daemon) shutdown() {
 	if d.worktrees != nil {
 		d.worktrees.StopAll()
 	}
+	// Background servers go too, as a foreground command does with StopAll.
+	d.mu.Lock()
+	var background []*proxyRun
+	for name, run := range d.proxyRuns {
+		if run.proxy.StopCommand != "" && !run.stopping {
+			background = append(background, run)
+		}
+		delete(d.proxyRuns, name)
+	}
+	d.mu.Unlock()
+	d.stopProxyRuns(background)
+
 	d.reloadMu.Lock()
 	defer d.reloadMu.Unlock()
 
@@ -279,7 +295,7 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 
-	d := &daemon{root: cfg.Root, version: cfg.Version, startedAt: time.Now(), procs: supervisor.New(), leaves: certs.NewLeaves(), restarts: map[string]int{}}
+	d := &daemon{root: cfg.Root, version: cfg.Version, startedAt: time.Now(), procs: supervisor.New(), leaves: certs.NewLeaves(), restarts: map[string]int{}, proxyRuns: map[string]*proxyRun{}}
 	defer d.shutdown()
 
 	d.binaries = binaries.NewCatalog(binaries.DefaultSource(cfg.Root), d.channel)
@@ -440,8 +456,43 @@ func (d *daemon) projectFiles() string {
 				fmt.Fprintf(&b, "%s\n", file)
 			}
 		}
+		// The settings files and the Caddy directives they name (see siteHandlers).
+		files := project.SettingsFiles(cfg, site)
+		if file, _, _ := project.CaddyFile(cfg, site); file != "" {
+			files = append(files, file)
+		}
+		for _, file := range files {
+			if info, err := os.Stat(file); err == nil {
+				fmt.Fprintf(&b, "%s %d %d\n", file, info.Size(), info.ModTime().UnixNano())
+			}
+		}
 	}
 	return b.String()
+}
+
+// siteHandlers reads the Caddy directives a site's flock.yml or flock.local.yml names with
+// `caddyfile:` (see project.CaddyFile) and checks them in ws, the site as it is served. A problem
+// is a warning: the site is served without them, and the other sites aren't affected.
+func siteHandlers(cfg *config.Config, site config.Site, ws web.Site) (handlers, problem string) {
+	file, from, err := project.CaddyFile(cfg, site)
+	if err != nil {
+		return "", fmt.Sprintf("caddyfile: %s: %v", site.Name, err)
+	}
+	if file == "" {
+		return "", ""
+	}
+	data, err := os.ReadFile(file)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Sprintf("caddyfile: %s: %s names %s, which doesn't exist", site.Name, from, file)
+	}
+	if err != nil {
+		return "", fmt.Sprintf("caddyfile: %s: %v", site.Name, err)
+	}
+	ws.Handlers = string(data)
+	if err := web.CheckHandlers(ws, file); err != nil {
+		return "", fmt.Sprintf("caddyfile: %s is served without its directives: %v", site.Name, err)
+	}
+	return ws.Handlers, ""
 }
 
 // breakpointInterval is how often the sites' PhpStorm workspaces are checked for breakpoints.
@@ -609,8 +660,9 @@ func (d *daemon) reload() error {
 		return debugPools[version]
 	}
 
-	// shareable are the served sites a share can serve: their document root and PHP version.
-	type shareable struct{ root, version string }
+	// shareable are the served sites a share can serve: their document root and PHP version, or
+	// a Node.js app's dev server and domain.
+	type shareable struct{ root, version, devServer, domain string }
 	shareables := map[string]shareable{}
 
 	sites := cfg.AllSites()
@@ -645,6 +697,34 @@ func (d *daemon) reload() error {
 				}
 			}
 			status.Domains = append(status.Domains, sd)
+		}
+
+		if site.RunsNode() {
+			// A Node.js app: Flock runs its dev server and passes the site's requests to it; PHP
+			// and the document root don't matter. The page for a site that isn't secured still
+			// offers the app's Secure button (Root set: see web.Site.proxied).
+			status.Server = config.ServerNode
+			ns := d.nodeSite(cfg, site, nodeVersion.Version, append([]string{domain}, served...))
+			status.NodeServer = &ns.status
+			ws := web.Site{Domain: domain, Aliases: aliases, Root: site.Path, Proxy: ns.upstream}
+			if ns.spec != nil {
+				d.procs.Ensure(*ns.spec)
+				keep[ns.spec.Name] = true
+				shareables[site.Name] = shareable{devServer: ns.upstream, domain: domain}
+			} else {
+				// Whatever else answers on the port (another app, if it's taken) is never served.
+				status.Problem, ws.Down = ns.status.Problem, ns.status.Problem
+			}
+			if site.Secured {
+				if ws.CertFile, ws.KeyFile, err = ca.SiteCert(domain); err != nil {
+					return fmt.Errorf("certificate for %s: %w", domain, err)
+				}
+			}
+			status.URL = scheme + "://" + domain + portSuffix(scheme, cfg)
+			webSites = append(webSites, ws)
+			domains = append(append(domains, domain), served...)
+			statuses = append(statuses, status)
+			continue
 		}
 
 		root := project.RootFor(&site)
@@ -726,13 +806,78 @@ func (d *daemon) reload() error {
 		status.URL = scheme + "://" + domain + portSuffix(scheme, cfg)
 		shareables[site.Name] = shareable{root: ws.Root, version: version}
 
+		// Checked once the site is complete: its directives adapt in the block it is served with.
+		if handlers, problem := siteHandlers(cfg, site, ws); problem != "" {
+			warnings = append(warnings, problem)
+		} else {
+			ws.Handlers = handlers
+		}
 		webSites = append(webSites, ws)
 		domains = append(append(domains, domain), served...)
 		statuses = append(statuses, status)
 	}
 
+	// Proxied names pass every request to their own server. A site's name wins over a proxy's: they
+	// can only clash through a parked directory or a config edited by hand.
+	taken := map[string]bool{}
+	for _, name := range domains {
+		taken[name] = true
+	}
+	var proxies []api.ProxyStatus
+	d.mu.Lock()
+	var unwanted []*proxyRun
+	for name, run := range d.proxyRuns {
+		if p, ok := cfg.FindProxy(name); !ok || p.Command == "" {
+			// Removed, or its command was: Retain stops a foreground one, a background one is
+			// stopped with its stop command.
+			delete(d.proxyRuns, name)
+			if run.proxy.StopCommand != "" && !run.stopping {
+				unwanted = append(unwanted, run)
+			}
+		}
+	}
+	d.mu.Unlock()
+	if len(unwanted) > 0 {
+		go d.stopProxyRuns(unwanted)
+	}
+	for _, p := range cfg.Proxies {
+		domain := cfg.ProxyDomain(p)
+		status := api.ProxyStatus{Name: p.Name, Domain: domain, Upstream: p.Upstream, Secured: p.Secured}
+		if p.Command != "" {
+			status.Command = &api.ProxyCommand{Command: p.Command, Dir: p.Dir, StopCommand: p.StopCommand, Log: config.ProxyLog(p.Name)}
+			d.mu.Lock()
+			_, started := d.proxyRuns[p.Name]
+			d.mu.Unlock()
+			// A started command in the foreground keeps running, restarted with a new command.
+			if started && p.StopCommand == "" {
+				spec := d.proxySpec(p)
+				d.procs.Ensure(spec)
+				keep[spec.Name] = true
+			}
+		}
+		if taken[domain] {
+			status.Problem = domain + " is served by a site of the same name"
+			proxies = append(proxies, status)
+			continue
+		}
+		ws := web.Site{Domain: domain, Proxy: p.Upstream}
+		scheme := "http"
+		if p.Secured {
+			scheme = "https"
+			if ws.CertFile, ws.KeyFile, err = ca.SiteCert(domain); err != nil {
+				return fmt.Errorf("certificate for %s: %w", domain, err)
+			}
+		}
+		status.URL = scheme + "://" + domain + portSuffix(scheme, cfg)
+		taken[domain] = true
+		webSites = append(webSites, ws)
+		domains = append(domains, domain)
+		proxies = append(proxies, status)
+	}
+
 	// Shares always go through the version's normal FastCGI pool, also for FrankenPHP sites: only
-	// FastCGI takes the per-request settings that keep a share safe (see web.Share).
+	// FastCGI takes the per-request settings that keep a share safe (see web.Share). A Node.js
+	// app's share goes to its dev server, which is the app.
 	var shares []web.Share
 	if d.shares != nil {
 		keep := map[string]bool{}
@@ -743,6 +888,10 @@ func (d *daemon) reload() error {
 		for _, s := range d.shares.Serving() {
 			info, ok := shareables[s.Site]
 			if !ok {
+				continue
+			}
+			if info.devServer != "" {
+				shares = append(shares, web.Share{Port: s.Port, DevServer: info.devServer, Domain: info.domain})
 				continue
 			}
 			upstreams, err := pool(info.version)
@@ -845,7 +994,7 @@ func (d *daemon) reload() error {
 	}
 
 	d.mu.Lock()
-	d.cfg, d.sites, d.warnings, d.problems, d.breakpointSites = cfg, statuses, warnings, problems, breakpoints
+	d.cfg, d.sites, d.proxies, d.warnings, d.problems, d.breakpointSites = cfg, statuses, proxies, warnings, problems, breakpoints
 	d.mu.Unlock()
 
 	go d.checkWildcard()
@@ -998,8 +1147,16 @@ func (s pgService) Live() bool { return true }
 
 func (s pgService) Reload() error { return s.d.reload() }
 
-// Status implements api.Backend.
+// Status implements api.Backend. What answers at proxies and Node.js sites is probed outside the
+// lock: a dev server that doesn't answer takes a moment to say so.
 func (d *daemon) Status() api.Status {
+	st := d.status()
+	st.Sites = d.liveNodeServers(st.Sites)
+	st.Proxies = d.liveProxyCommands(d.probe.live(d.root, st.Proxies))
+	return st
+}
+
+func (d *daemon) status() api.Status {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
@@ -1008,6 +1165,7 @@ func (d *daemon) Status() api.Status {
 		PID:       os.Getpid(),
 		StartedAt: d.startedAt,
 		Sites:     d.withWorktrees(d.withShares(withBoost(d.liveSites()))),
+		Proxies:   d.proxies,
 		Processes: d.procs.Status(),
 		Warnings:  d.warnings,
 	}
